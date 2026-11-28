@@ -192,3 +192,13 @@ test("names come from the pane that died first, not one Herdr re-adopted while i
   assert.deepEqual(plan.tabs.map((g) => g.tab), ["tbD", "tbC", "tbE"]);
   assert.equal(plan.where, "proj / 3");
 });
+
+// macOS: Herdr starts agents in a login shell.
+const MAC = ["/bin/zsh", "-lic", '"$@"; exec "$0" -li', "/bin/zsh"];
+
+test("unwrap finds the agent inside the macOS login-shell wrapper", () => {
+  assert.deepEqual(unwrap([...MAC, "claude", "fix login"]).cmd, ["claude", "fix login"]);
+  assert.deepEqual(unwrap([...MAC, "claude"]).shell, MAC);
+  assert.deepEqual(tabArgv({ argv: [...MAC, "claude", "--model", "opus", "fix the login bug"] }), ["claude", "--model", "opus", "--continue"]);
+  assert.equal(unwrap(["/bin/zsh", "-li"]).cmd, null);
+});

@@ -48,11 +48,12 @@ export function qualify(id, machine) {
 /**
  * Splits a recorded argv into the shell Herdr wrapped an agent in and the agent's command.
  * Herdr starts agents as `[sh, -ic|-c, '"$@"; exec "$0" -i', sh, ...cmd]` (fish and other
- * machines use their own script of the same shape). `cmd` is null for a plain shell.
+ * machines use their own script of the same shape; macOS uses a login shell, `-lic` and `-li`).
+ * `cmd` is null for a plain shell.
  */
 export function unwrap(argv) {
   const a = Array.isArray(argv) ? argv : [];
-  if (a.length >= 4 && (a[1] === "-ic" || a[1] === "-c") && /exec .*-i$/.test(a[2] || "")) {
+  if (a.length >= 4 && /^-[a-z]*c$/.test(a[1] || "") && /exec .*-[a-z]*i[a-z]*$/.test(a[2] || "")) {
     const cmd = a.slice(4);
     return { shell: a.slice(0, 4), cmd: cmd.length ? cmd : null };
   }
