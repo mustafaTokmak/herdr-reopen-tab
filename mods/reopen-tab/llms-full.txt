@@ -32,8 +32,9 @@ errors; do not open, restart or close Herdr or any terminal to make one work.
 After a reopen, list again or run `herdr-app ls` to confirm.
 
 What comes back: each pane's command and the folder it started in (not one it
-`cd`-ed to later); claude reruns with --continue and codex with resume --last,
-without resending a first task; other programs rerun as they were. Panes come back
+`cd`-ed to later); claude resumes its own session when the session-map hook is
+installed (else --continue) and codex reruns with resume --last, without
+resending a first task; other programs rerun as they were. Panes come back
 side by side with even widths (herdr-core does not keep split shapes). Mod panes
 (no terminal) and panes closed earlier in the tab don't come back. Names come
 from Herdr's `where` label; a tab nobody named comes back unnamed.

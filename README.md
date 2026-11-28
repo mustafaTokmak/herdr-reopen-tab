@@ -38,7 +38,7 @@ On Linux and Windows the key is Super+Shift+T (`ctrl-shift-t` is already Herdr's
 |---|---|
 | a tab, its space still open | into that space, before the first tab made after it |
 | a whole space | the space, with its name and every tab closed with it, in order |
-| `claude …` | `claude … --continue` (the first task isn't sent again) |
+| `claude …` | its own session, `claude … --resume <id>`, with the [session-map hook](#each-claude-pane-on-its-own-session); else `claude … --continue` (the first task isn't sent again) |
 | `codex …` | `codex resume --last …` |
 | a command that names a session, a one-shot run (`-p`), a subcommand | the same command |
 | a shell or any other program | the same, in the folder it started in |
@@ -50,6 +50,29 @@ On Linux and Windows the key is Super+Shift+T (`ctrl-shift-t` is already Herdr's
 - Mod panes don't come back.
 - A tab nobody named comes back unnamed.
 - [RECIPE.md](RECIPE.md) has the details, including a Herdr close race that can cost a slow-dying single-pane tab its name.
+
+## Each Claude pane on its own session
+
+`--continue` resumes the newest conversation in a folder. With two Claude tabs in one folder, a reopened tab can pick up the other tab's session. The optional session-map hook fixes that. It records which Claude session each Herdr terminal runs, and a reopen then runs `claude --resume <that id>` with the pane's other options.
+
+- A pane that closed while Claude was working comes back with one question: Claude says where it stopped and asks whether to continue. It never carries on by itself.
+- It needs `jq`. It writes only `data/reopen-tab/sessions/<terminal>.json`, prints nothing and always exits 0.
+- Only interactive sessions count: `claude -p`, the Agent SDK and editors are ignored even inside a Herdr pane.
+- Without the hook, a reopen works as before (`--continue`).
+
+Add it to `~/.claude/settings.json`, merged with any hooks you have:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "sh ~/.config/herdr-app/mods/reopen-tab/session-map.sh", "timeout": 5 }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "sh ~/.config/herdr-app/mods/reopen-tab/session-map.sh", "timeout": 5 }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "sh ~/.config/herdr-app/mods/reopen-tab/session-map.sh", "timeout": 5 }] }]
+  }
+}
+```
+
+Claude sessions started before you add it are picked up at their next prompt.
 
 ## For agents
 
@@ -82,12 +105,12 @@ It runs:
 - `sh -c 'test -d …'`, to check the folder still exists;
 - `git rev-parse`, for the space name.
 
-It writes only its own `data/reopen-tab/` folder, and it never reaches the network.
+With the session-map hook, it also reads `data/reopen-tab/sessions/` and the end of each session's transcript (`tail -c`). It writes only its own `data/reopen-tab/` folder, and it never reaches the network.
 
 ## Development
 
 ```sh
-npm test                                       # 26 tests: plan logic, agent adapter, coverage, docs drift
+npm test                                       # 42 tests: plan logic, session map, agent adapter, coverage, docs drift
 npm run docs                                   # regenerate llms.txt, llms-full.txt, SKILL.md
 herdr-app check mods/reopen-tab
 ```

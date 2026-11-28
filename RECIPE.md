@@ -16,7 +16,7 @@ Cmd+Shift+T for the Herdr desktop app, like a browser's: it brings back the tab 
 - Each press brings back the newest close not yet brought back, like a browser, up to the last 25. Each close comes back once. Pressing again while the popup is still working takes the close after it.
 - If the tab's space is open, the tab comes back into it, placed before the first open tab that was made after it. If the space closed too, the space comes back, with every tab that closed along with it (within 15 s), in their old order. Its name comes back too, unless it was named after its folder or git repo; in that case it comes back unnamed, as it was. Its machine is the same one.
 - Every terminal pane comes back running the same command, in the folder it started in. The first one opens with the tab; the others split to the right of it, with even widths.
-  - `claude` gets `--continue`, and `codex` becomes `codex resume --last`. Either way the first task Herdr gave it is not sent again.
+  - `claude` gets `--continue` (with the session-map hook, its own session: see below), and `codex` becomes `codex resume --last`. Either way the first task Herdr gave it is not sent again.
   - A command that already names a session (`--resume`, `codex resume …`), a one-shot run (`-p`, `--print`) and a subcommand (`claude doctor`) rerun exactly as they were. So do other programs.
   - A plain shell comes back as a shell.
 - If the folder is gone, the tab starts in its space's folder.
@@ -47,7 +47,7 @@ Cmd+Shift+T for the Herdr desktop app, like a browser's: it brings back the tab 
   - `git rev-parse --show-toplevel`, to tell whether the space was named after its repo.
 
   It never reaches the network.
-- **Files:** only its own `data/reopen-tab/`:
+- **Files:** only its own `data/reopen-tab/` (and, with the session-map hook, each session's transcript end, read with `tail -c`):
   - `ledger.json`: tabs already reopened, old to new space ids, and when each reopened tab was first made, 200 entries each;
   - `request.json` and `result.json`: the agent handshake.
 - `plan.js` holds the logic as pure functions, with no `herdr` imports, so `node --test` checks it: unwrapping commands, resume rules, grouping closes, picking the next one, placing it.
@@ -80,12 +80,39 @@ Cmd+Shift+T for the Herdr desktop app, like a browser's: it brings back the tab 
 - Names come only from Herdr's `where` label. A tab nobody named (shown as "1", "2") comes back unnamed.
 - Shipped layouts don't run a mod in the background, so nothing watches between presses. Everything is read from the core at press time, which took under half a second in testing.
 - On Linux and Windows, `ctrl-shift-t` is already Herdr's new tab, and `cmd-shift-t` means Super+Shift+T, which some desktops take for themselves. In that case, bind `mod.open:reopen-tab` to a free key such as `alt-shift-t`.
-- Built and tested with the Herdr app 0.1.9 and herdr-core 0.1.14 on Linux (an isolated app home, core session and X display). It has not been tried on a Mac yet.
+- Built and tested with the Herdr app 0.1.9 and herdr-core 0.1.14 on Linux (an isolated app home, core session and X display). It has since been tested on macOS too (Herdr app 0.1.18, herdr-core 0.1.22).
+- On macOS, Herdr starts agents in a login shell: `[/bin/zsh, -lic, '"$@"; exec "$0" -li', /bin/zsh, …cmd]`. `unwrap` accepts any `-…c` flag and a script that ends in `exec … -…i…`. Without that, the whole wrapper reruns inside a new wrapper, Claude starts fresh, and the first task is sent again.
+- `herdr-app check` runs `init()` for real, so `init()` returns early when `checking()` is true. Otherwise a check could reopen a tab.
+
+## Session map: each Claude pane resumes its own session
+
+Optional, tested on macOS with the Herdr app 0.1.18, herdr-core 0.1.22 and Claude Code 2.1.332. Without it, `--continue` resumes the folder's newest conversation, which belongs to another pane when two Claude tabs share a folder.
+
+- **Hook:** `session-map.sh` is a Claude Code command hook on `SessionStart`, `UserPromptSubmit` and `Stop` (`~/.claude/settings.json`, `sh '<mod>/session-map.sh'`, timeout 5). It writes `data/<mod folder>/sessions/<HC_TERMINAL_ID>.json`: `{session_id, cwd, busy, ts, transcript}`. It is POSIX sh plus one `jq` call, writes a temp file then renames it, prints nothing, always exits 0 and takes about 12 ms.
+  - Only interactive Claude writes: `CLAUDE_CODE_ENTRYPOINT` must be `cli`. `claude -p` reports `sdk-cli`, even when it runs inside an interactive Claude's Bash tool, whose shell has `cli`. Both inherit the pane's `HC_TERMINAL_ID`.
+  - It ignores events with `agent_id` (subagents), and terminals without `HC_TERMINAL_ID` (Claude outside Herdr).
+  - `SessionStart` sets busy false. A `compact` source keeps busy, because a compaction can happen mid-turn. `UserPromptSubmit` sets busy true and `Stop` sets it false. Either one starts the mapping for a session that began before the hook existed.
+  - `cwd` is where Claude started. The hook's `cwd` follows Bash `cd`, so only a `startup` (or a first file) takes it. `/clear` brings a new id with source `clear`, and the folder carries over.
+- **Reopen:** after `nextClose` claims the plan, `ownSession` maps each local closed terminal through `withSession(record, session, tail)` (plan.js, pure). `tail` is `tail -c 262144` of the transcript, or null when the file is missing.
+  - It applies only when the pane's command is `claude` with no skip option. It keeps every option with its values (arity table from `claude --help`). It drops `-c`, `--continue`, `-r`/`--resume [v]`, `--session-id v`, `--fork-session`, `--from-pr [v]` and every positional word, so a one-word prompt is not sent again.
+  - It adds `--resume <id>`. When the file says busy and the transcript's last user/assistant entry is not `[Request interrupted by user…]`, it also sends `RESUME.claude.ask`: Claude says in two lines what it was doing and what is left, then asks whether to continue. It never continues on its own. An Esc interrupt fires no `Stop`, so the transcript is the only sign of one. An empty `ask` sends nothing.
+  - The rebuilt record carries `exact: true`, so `tabArgv` and `splitArgv` don't apply upstream's rule to it (that rule drops a last argument with spaces as a task). On the next close, the record has no mark, so the question is dropped like any task.
+  - A session that was never prompted has no transcript, and `--resume` fails there with "No conversation found". It starts fresh with `--session-id <id>`, which also keeps upstream's `--continue` off.
+  - The pane starts in the session's `cwd`, else the record's folder, else upstream's rules.
+  - No session file (hook off, another machine) leaves upstream's path exactly as it was.
+- **Pruning,** on every press, reuses the same `hc ls --all`. It deletes a session file whose terminal is in neither ls nor `terminals()` (once the file is older than a minute), or one untouched for 14 days whose terminal is not live.
+- **Agent CLI:** `agent.mjs` `list` reads the same session files (Node), so the commands it shows are the ones a reopen runs.
+- **Watch out:**
+  - Herdr's `<hc>`-wrapped `hc send` can't type `/clear` or a shell command into an agent terminal: use `hc keys`.
+  - Claude in vim mode needs two Esc presses to interrupt.
+  - This Claude Code version moves a standalone `sleep 30` to the background, so test a busy close with `perl -e 'sleep 30'`.
+  - If a reopened pane is closed again before its Claude fires `SessionStart` (a second or two), there is no file yet. Upstream's rule then reruns `--resume <id>`, without the question.
+  - Claude typed by hand into a plain shell pane comes back as a shell.
 
 ## Done when
 
 - `herdr-app check mods/reopen-tab` passes.
-- `npm test` passes (26 tests). They include the check that every key and `mod.open` has an MCP tool, a JSON API route and a CLI command, and the check that `llms.txt`, `llms-full.txt` and `SKILL.md` match `agent-tools.json`.
+- `npm test` passes (42 tests). They include the check that every key and `mod.open` has an MCP tool, a JSON API route and a CLI command, and the check that `llms.txt`, `llms-full.txt` and `SKILL.md` match `agent-tools.json`.
 - Close the middle tab of three: two panes, `claude "fix login"` and a shell in `/etc`. Press Cmd+Shift+T. It comes back:
   - second, named as before;
   - with claude run as `claude --continue` and the task not sent again;
@@ -95,3 +122,9 @@ Cmd+Shift+T for the Herdr desktop app, like a browser's: it brings back the tab 
 - Close a tab on another machine, then press. It comes back on that machine, in its folder there.
 - Close two tabs and press twice quickly: both come back. Press with nothing closed: the toast shows.
 - `herdr-reopen-tab list` names the close and says what the key brings back next. `herdr-reopen-tab reopen --tab <older id>` brings back an older close in its place. The MCP `tools/list` shows both tools. `curl -H 'Origin: https://example.com' …/v1/closed-tabs` gets 403.
+- Session map: `npm test` covers exact resume, the question and the hook (42 tests in all).
+- Two Claude tabs in one folder: close the older one and press. It comes back on its own session id (`--resume <its id>`, its own history on screen), not the newer tab's.
+- Close a Claude tab mid-turn (`perl -e 'sleep 30'`): it comes back, says where it stopped and asks whether to continue, and runs nothing. Close it again while idle: it comes back with no message.
+- `/clear`, then close and press: the post-clear session comes back.
+- `claude -p` typed in a pane, or run from a pane Claude's Bash tool, leaves that pane's session file unchanged.
+- Delete a pane's session file, close, press: `claude … --continue`, as upstream.

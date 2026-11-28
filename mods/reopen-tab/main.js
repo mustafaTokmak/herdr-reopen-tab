@@ -2,7 +2,7 @@ import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { hc, exec, spaces, panes, terminals, theme, props, run, closeOverlay, notify, appHome, readTextFile, checking } from "herdr";
 import * as fs from "fs/promises";
-import { closedTabs, nextClose, position, splitArgv, tabArgv, start, names, tabName, base, readLedger, addToLedger, describe, RESUME } from "./plan.js";
+import { closedTabs, nextClose, position, splitArgv, tabArgv, start, names, tabName, base, readLedger, addToLedger, describe, RESUME, withSession, machineOf } from "./plan.js";
 
 // This mod's own folder under the app home: the ledger of reopened tabs, and the
 // request/result pair an agent uses (bin/herdr-reopen-tab.mjs, the MCP server).
@@ -47,11 +47,60 @@ async function request() {
   }
 }
 
+const SESSION_DAYS = 14;
+
+/** Session files (session-map.sh) of terminals the core no longer knows, or untouched for 14 days
+ *  and not running. A file younger than a minute may be a terminal newer than `addresses`. */
+async function prune(addresses) {
+  const dir = `${DATA()}/sessions`;
+  let files;
+  try {
+    files = await fs.readdir(dir);
+  } catch (_) {
+    return;
+  }
+  const live = new Set(terminals().map((t) => t.address));
+  const known = new Set([...addresses, ...live]);
+  const now = Date.now();
+  for (const name of files.filter((file) => file.endsWith(".json"))) {
+    const address = name.slice(0, -5);
+    let ts = 0;
+    try {
+      ts = JSON.parse(await read(`sessions/${name}`)).ts || 0;
+    } catch (_) {}
+    if ((!known.has(address) && now - ts > 60000) || (!live.has(address) && now - ts > SESSION_DAYS * 86400000)) await fs.unlink(`${dir}/${name}`).catch(() => {});
+  }
+}
+
+/** A closed pane with the Claude session the session-map hook saw it run (this machine only),
+ *  so it resumes that session. The transcript's end says whether a busy turn was interrupted. */
+async function ownSession(record) {
+  if (machineOf(record.address)) return record;
+  let session;
+  try {
+    session = JSON.parse(await read(`sessions/${record.address}.json`));
+  } catch (_) {
+    return record;
+  }
+  if (!session?.session_id) return record;
+  let tail;
+  if (session.transcript) {
+    try {
+      const r = await exec("tail", ["-c", "262144", session.transcript]);
+      tail = r.code === 0 ? r.stdout : null;
+    } catch (_) {}
+  }
+  const cwd = (await exists(session.cwd, null)) ? session.cwd : null;
+  return withSession(record, { ...session, cwd }, tail);
+}
+
 /** Finished terminals that were killed while in a Herdr tab, with their full records. */
 async function closedRecords() {
   const ls = await hc(["ls", "--all", "--json"]);
   if (ls.code !== 0) throw new Error(ls.stderr.trim() || "hc ls failed");
-  const listed = (JSON.parse(ls.stdout).terminals || []).filter((t) => t.state === "finished" && t.reason === "killed" && t.where);
+  const all = JSON.parse(ls.stdout).terminals || [];
+  const pruned = prune(all.map((t) => t.address));
+  const listed = all.filter((t) => t.state === "finished" && t.reason === "killed" && t.where);
   const records = [];
   for (let i = 0; i < listed.length; i += 16) {
     const batch = await Promise.all(listed.slice(i, i + 16).map(async (t) => {
@@ -65,6 +114,7 @@ async function closedRecords() {
     }));
     records.push(...batch.filter(Boolean));
   }
+  await pruned;
   return records;
 }
 
@@ -183,6 +233,8 @@ export default class ReopenTab extends View {
     }
     // Claimed first, so a second press while this one works takes the next close.
     await remember({ tabs: plan.tabs.map((t) => t.tab) });
+    // Each Claude pane resumes its own session, not the folder's newest.
+    for (const closed of plan.tabs) closed.terminals = await Promise.all(closed.terminals.map(ownSession));
     const tab = tabName(names(plan.tabs[0].where).tab);
     this.text = plan.newSpace && plan.tabs.length > 1 ? `Reopening ${plan.tabs.length} tabs of ${names(plan.where).space}…` : `Reopening ${tab || "tab"}…`;
     cx.notify();

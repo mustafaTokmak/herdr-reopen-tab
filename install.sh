@@ -18,10 +18,10 @@ fi
 
 "$app" check "$src/mods/reopen-tab"
 mkdir -p "$dest"
-for f in main.js plan.js mod.json package.json agent.mjs agent-tools.json SKILL.md llms.txt llms-full.txt; do
+for f in main.js plan.js mod.json package.json agent.mjs agent-tools.json SKILL.md llms.txt llms-full.txt session-map.sh; do
   cp "$src/mods/reopen-tab/$f" "$dest/$f"
 done
-chmod +x "$dest/agent.mjs"
+chmod +x "$dest/agent.mjs" "$dest/session-map.sh"
 echo "Installed the mod in $dest"
 
 # Merge keys.json: add our keys; never replace one you already use.
@@ -61,4 +61,5 @@ if command -v node >/dev/null 2>&1; then
 else
   echo "Install Node 18+ for the agent CLI and MCP server (the key works without it)."
 fi
+echo "Optional: for each Claude pane to resume its own session, add the session-map hook (README: Each Claude pane on its own session)."
 echo "Close a tab, then press Cmd+Shift+T (Super+Shift+T on Linux and Windows)."
