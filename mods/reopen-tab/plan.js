@@ -12,6 +12,7 @@ export const DEPTH = 25;
  * How a reopened agent picks up its last conversation in that folder.
  * `session`: the command already names one (rerun it, minus its first task).
  * `skip`: a one-shot or help run: rerun exactly as it was.
+ * `ask`: with the session map (withSession), the first message to a session that closed mid-turn.
  * Remove an entry to start that agent fresh instead.
  */
 export const RESUME = {
@@ -19,6 +20,7 @@ export const RESUME = {
     session: ["-c", "--continue", "-r", "--resume", "--session-id", "--from-pr"],
     skip: ["-p", "--print", "-h", "--help", "-v", "--version"],
     resume: (cmd) => [...cmd, "--continue"],
+    ask: "This session was closed while you were working. Don't continue yet: in two lines, say what you were doing and what is left, then ask me whether to continue.",
   },
   codex: {
     session: ["resume"],
@@ -48,11 +50,12 @@ export function qualify(id, machine) {
 /**
  * Splits a recorded argv into the shell Herdr wrapped an agent in and the agent's command.
  * Herdr starts agents as `[sh, -ic|-c, '"$@"; exec "$0" -i', sh, ...cmd]` (fish and other
- * machines use their own script of the same shape). `cmd` is null for a plain shell.
+ * machines use their own script of the same shape; macOS uses a login shell, `-lic` and `-li`).
+ * `cmd` is null for a plain shell.
  */
 export function unwrap(argv) {
   const a = Array.isArray(argv) ? argv : [];
-  if (a.length >= 4 && (a[1] === "-ic" || a[1] === "-c") && /exec .*-i$/.test(a[2] || "")) {
+  if (a.length >= 4 && /^-[a-z]*c$/.test(a[1] || "") && /exec .*-[a-z]*i[a-z]*$/.test(a[2] || "")) {
     const cmd = a.slice(4);
     return { shell: a.slice(0, 4), cmd: cmd.length ? cmd : null };
   }
@@ -97,7 +100,8 @@ export function start(record) {
 export function splitArgv(record, resume = RESUME) {
   const { folder, argv } = start(record);
   const { shell, cmd } = unwrap(argv);
-  const next = cmd && agentCommand(cmd, resume);
+  // `exact`: withSession already built the resume command.
+  const next = cmd && (record?.exact ? cmd : agentCommand(cmd, resume));
   const raw = next ? (shell ? [...shell, ...next] : next) : shell && shell.length ? shell : null;
   const windows = [argv[0], raw?.[0]].some((p) => /\.exe$|\\/i.test(p || ""));
   if (windows || !folder) return raw;
@@ -107,7 +111,62 @@ export function splitArgv(record, resume = RESUME) {
 /** The agent command for `tab.new`/`space.new` (Herdr wraps it in the shell itself), or null for a shell. */
 export function tabArgv(record, resume = RESUME) {
   const { cmd } = unwrap(start(record).argv);
-  return cmd ? agentCommand(cmd, resume) : null;
+  return cmd ? (record?.exact ? cmd : agentCommand(cmd, resume)) : null;
+}
+
+/**
+ * Claude's options and how many words each takes, copied from `claude --help` of Claude Code
+ * 2.1.332 (recheck after a Claude Code update that adds options): 1 one value,
+ * "*" every following non-option word, "?" the next non-option word if there is one, 0 none.
+ * An option not listed here keeps the next non-option word, unless that word is the trailing prompt.
+ */
+const CLAUDE_ARITY = Object.fromEntries([
+  ...["--agent", "--agents", "--append-system-prompt", "--append-system-prompt-file", "--autocompact", "--debug-file", "--effort", "--environment", "--fallback-model", "--input-format", "--json-schema", "--max-budget-usd", "--max-turns", "--model", "-n", "--name", "--output-format", "--permission-mode", "--permission-prompt-tool", "--permission-prompts", "--plugin-dir", "--plugin-url", "--remote-control-session-name-prefix", "--session-id", "--setting-sources", "--settings", "--system-prompt", "--system-prompt-file", "--system-prompt-snapshot"].map((o) => [o, 1]),
+  ...["--add-dir", "--allowedTools", "--allowed-tools", "--betas", "--disallowedTools", "--disallowed-tools", "--file", "--mcp-config", "--tools"].map((o) => [o, "*"]),
+  ...["--cloud", "-d", "--debug", "--from-pr", "--prompt-suggestions", "--remote-control", "-r", "--resume", "--teleport", "-w", "--worktree"].map((o) => [o, "?"]),
+  ...["--allow-dangerously-skip-permissions", "--ax-screen-reader", "--bg", "--background", "--bare", "--brief", "--chrome", "-c", "--continue", "--dangerously-skip-permissions", "--desktop", "--disable-slash-commands", "--exclude-dynamic-system-prompt-sections", "--fork-session", "--forward-subagent-text", "--ide", "--include-hook-events", "--include-partial-messages", "--no-chrome", "--no-session-persistence", "--replay-user-messages", "--restricted", "--safe-mode", "--strict-mcp-config", "--tmux", "--verbose"].map((o) => [o, 0]),
+]);
+/** Options that pick a conversation: an exact resume replaces them. */
+const CLAUDE_SESSION = new Set(["-c", "--continue", "-r", "--resume", "--session-id", "--fork-session", "--from-pr"]);
+
+/**
+ * Exact resume: a closed `claude` pane comes back on the session the session-map hook saw it run
+ * (`session`: { session_id, cwd, busy }), not the folder's newest. Returns the record with its
+ * argv rebuilt: the same options, without session options or a prompt, plus `--resume <id>`, and
+ * the `ask` message when Claude was mid-turn and not interrupted. `tail`: the end of the session's
+ * transcript; null when there is none (a session never prompted), which starts it fresh under its
+ * id. Anything else, or no session, returns the record as it was (upstream's `--continue`).
+ */
+export function withSession(record, session, tail, resume = RESUME) {
+  const { folder, argv } = start(record);
+  const { shell, cmd } = unwrap(argv);
+  const rule = resume.claude;
+  if (!session?.session_id || !cmd || base(cmd[0]) !== "claude" || !rule || cmd.some((a) => rule.skip.includes(a))) return record;
+  const args = cmd.slice(1);
+  const value = (w) => w !== undefined && !w.startsWith("-");
+  const kept = [];
+  for (let i = 0; i < args.length; i++) {
+    const option = args[i].split("=")[0];
+    if (!args[i].startsWith("-")) continue; // a prompt: never sent twice
+    const n = args[i].includes("=") ? 0 : CLAUDE_ARITY[option];
+    const from = i;
+    if (n === 1 && i + 1 < args.length) i++;
+    else if (n === "*") while (value(args[i + 1])) i++;
+    else if (n === "?" && value(args[i + 1])) i++;
+    else if (n === undefined && value(args[i + 1]) && !(i + 2 === args.length && /\s/.test(args[i + 1]))) i++;
+    if (!CLAUDE_SESSION.has(option)) kept.push(...args.slice(from, i + 1));
+  }
+  // Esc ends a turn without the Stop hook, so busy stays set: the transcript says it was interrupted.
+  const last = String(tail || "").split("\n").reverse().map((l) => { try { return JSON.parse(l); } catch (_) { return null; } })
+    .find((e) => (e?.type === "user" || e?.type === "assistant") && !e.isMeta);
+  const said = last?.type === "user" ? last.message?.content : null;
+  const texts = typeof said === "string" ? [said] : Array.isArray(said) ? said.filter((b) => b?.type === "text").map((b) => b.text) : [];
+  const interrupted = texts.some((t) => String(t).startsWith("[Request interrupted by user"));
+  // A prompt with spaces: on the next close, the rebuild here or upstream's task rule drops it.
+  const ask = session.busy && !interrupted && rule.ask ? [rule.ask] : [];
+  const pick = tail === null ? ["--session-id", session.session_id] : ["--resume", session.session_id, ...ask];
+  const next = [cmd[0], ...kept, ...pick];
+  return { ...record, argv: shell ? [...shell, ...next] : next, cwd: session.cwd || folder, exact: true };
 }
 
 /** "Space / Tab" from Herdr's `where` label; the space part is known when the space is still open. */

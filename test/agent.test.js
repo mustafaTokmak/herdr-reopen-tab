@@ -123,3 +123,19 @@ test("llms.txt, llms-full.txt and SKILL.md are generated from agent-tools.json",
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("list shows a Claude pane's own session when the session-map hook saw it", async () => {
+  const MAC = ["/bin/zsh", "-lic", '"$@"; exec "$0" -li', "/bin/zsh"];
+  const id = "11111111-aaaa-4bbb-8ccc-000000000001";
+  const rec = { ...killed("t1", "tbA", 9000, 100, "proj / api"), argv: [...MAC, "claude", "--model", "opus", "fix it"] };
+  const fake = {
+    app: async () => ({ spaces: [{ id: "sp1", tabs: [] }] }),
+    hc: async (args) => (args[0] === "ls" ? { terminals: [{ ...rec, where: rec.labels.where }] } : rec),
+    read: async (name) => (name === "sessions/t1.json" ? JSON.stringify({ session_id: id, cwd: null, busy: false, transcript: "/t/x.jsonl" }) : ""),
+    tail: async () => JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Done." }] } }),
+  };
+  const out = await listClosed(fake);
+  assert.deepEqual(out.closed[0].panes[0].command, ["claude", "--model", "opus", "--resume", id]);
+  fake.read = async () => "";
+  assert.deepEqual((await listClosed(fake)).closed[0].panes[0].command, ["claude", "--model", "opus", "--continue"], "no session file: --continue");
+});

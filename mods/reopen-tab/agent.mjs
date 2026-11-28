@@ -6,7 +6,7 @@
 //   node agent.mjs reopen [--tab ID] [--md]
 // An agent's reopen goes through the mod itself (`herdr-app do mod.open`), with
 // data/reopen-tab/request.json naming the tab and result.json answering.
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile, writeFile, mkdir, open } from "node:fs/promises";
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, delimiter } from "node:path";
@@ -15,7 +15,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { createServer } from "node:http";
-import { closedTabs, nextClose, readLedger, describe, names, RESUME } from "./plan.js";
+import { closedTabs, nextClose, readLedger, describe, names, RESUME, withSession, machineOf } from "./plan.js";
 
 export const tools = JSON.parse(await readFile(new URL("./agent-tools.json", import.meta.url), "utf8"));
 const MOD = "reopen-tab";
@@ -91,7 +91,36 @@ export const io = {
     await writeFile(data(name), JSON.stringify(value, null, 2) + "\n");
   },
   wait: (ms) => new Promise((r) => setTimeout(r, ms)),
+  /** The last `bytes` of a file, or null when it can't be read (like `tail -c`). */
+  tail: async (path, bytes = 262144) => {
+    let file;
+    try {
+      file = await open(path, "r");
+      const { size } = await file.stat();
+      const buffer = Buffer.alloc(Math.min(size, bytes));
+      await file.read(buffer, 0, buffer.length, size - buffer.length);
+      return buffer.toString("utf8");
+    } catch (_) {
+      return null;
+    } finally {
+      await file?.close();
+    }
+  },
 };
+
+/** A closed pane with the Claude session the session-map hook saw it run, as the mod reopens it. */
+async function ownSession(io, record) {
+  if (machineOf(record.address)) return record;
+  let session;
+  try {
+    session = JSON.parse(await io.read(`sessions/${record.address}.json`));
+  } catch (_) {
+    return record;
+  }
+  if (!session?.session_id) return record;
+  const tail = session.transcript && io.tail ? await io.tail(session.transcript) : undefined;
+  return withSession(record, { ...session, cwd: session.cwd && existsSync(session.cwd) ? session.cwd : null }, tail);
+}
 
 /** Finished terminals killed while in a Herdr tab, as `hc get` has them (like the mod's own). */
 async function closedRecords(io) {
@@ -111,6 +140,8 @@ export async function listClosed(io_ = io) {
   const ledger = readLedger(await io_.read("ledger.json"));
   const open = new Set(world.spaces.flatMap((s) => s.tabs.map((t) => t.id)));
   const tabs = closedTabs(records, open, new Set(ledger.tabs), ledger.born);
+  // The commands shown are the ones a reopen runs: each Claude pane on its own session.
+  for (const t of tabs) t.terminals = await Promise.all(t.terminals.map((r) => ownSession(io_, r)));
   const plan = nextClose(tabs, new Set(world.spaces.map((s) => s.id)), ledger.spaces);
   return {
     closed: tabs.map((t) => describe(t, RESUME)),

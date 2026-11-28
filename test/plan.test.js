@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { unwrap, agentCommand, splitArgv, tabArgv, start, names, tabName, closedTabs, nextClose, position, readLedger, addToLedger, describe, KEEP } from "../mods/reopen-tab/plan.js";
+import { unwrap, agentCommand, splitArgv, tabArgv, start, names, tabName, closedTabs, nextClose, position, readLedger, addToLedger, describe, KEEP, withSession, RESUME } from "../mods/reopen-tab/plan.js";
 
 const WRAP = ["/bin/zsh", "-ic", '"$@"; exec "$0" -i', "/bin/zsh"];
 const REMOTE = ["sh", "-c", '"$@"; exec "${SHELL:-sh}" -i', "sh"];
@@ -191,4 +191,85 @@ test("names come from the pane that died first, not one Herdr re-adopted while i
   const plan = nextClose(tabs, new Set());
   assert.deepEqual(plan.tabs.map((g) => g.tab), ["tbD", "tbC", "tbE"]);
   assert.equal(plan.where, "proj / 3");
+});
+
+// macOS: Herdr starts agents in a login shell.
+const MAC = ["/bin/zsh", "-lic", '"$@"; exec "$0" -li', "/bin/zsh"];
+
+test("unwrap finds the agent inside the macOS login-shell wrapper", () => {
+  assert.deepEqual(unwrap([...MAC, "claude", "fix login"]).cmd, ["claude", "fix login"]);
+  assert.deepEqual(unwrap([...MAC, "claude"]).shell, MAC);
+  assert.deepEqual(tabArgv({ argv: [...MAC, "claude", "--model", "opus", "fix the login bug"] }), ["claude", "--model", "opus", "--continue"]);
+  assert.equal(unwrap(["/bin/zsh", "-li"]).cmd, null);
+});
+
+// Exact resume from the session-map hook.
+const ID = "38d23b5d-ab79-49f3-95ae-6bdc91a301fc";
+const S = { session_id: ID, cwd: "/src/app", busy: false };
+const line = (o) => JSON.stringify(o);
+const TAIL_DONE = [line({ type: "user", message: { content: "fix it" } }), line({ type: "assistant", message: { content: [{ type: "text", text: "Done." }] } }), line({ type: "system" })].join("\n");
+const TAIL_MID = [line({ type: "user", message: { content: "fix it" } }), line({ type: "assistant", message: { content: [{ type: "tool_use" }] } }), line({ type: "user", message: { content: [{ type: "tool_result", content: "ok" }] } })].join("\n");
+const TAIL_ESC = [line({ type: "assistant", message: { content: [{ type: "text", text: "# Tides" }] } }), line({ type: "user", message: { content: [{ type: "text", text: "[Request interrupted by user]" }] } }), line({ type: "file-history-snapshot" })].join("\n");
+const resumed = (argv, session = S, tail = TAIL_DONE) => tabArgv(withSession({ argv: [...MAC, ...argv], cwd: "/src/app" }, session, tail));
+
+test("a claude pane resumes its own session, with its other options kept", () => {
+  assert.deepEqual(resumed(["claude"]), ["claude", "--resume", ID]);
+  assert.deepEqual(resumed(["claude", "--model", "opus", "--effort", "xhigh", "--permission-mode", "plan", "--chrome", "fix the login bug"]),
+    ["claude", "--model", "opus", "--effort", "xhigh", "--permission-mode", "plan", "--chrome", "--resume", ID]);
+  assert.deepEqual(resumed(["claude", "--allowedTools", "Bash(sleep:*)", "Read", "--model=haiku"]), ["claude", "--allowedTools", "Bash(sleep:*)", "Read", "--model=haiku", "--resume", ID]);
+  assert.deepEqual(resumed(["/Users/me/.local/bin/claude", "--dangerously-skip-permissions"]), ["/Users/me/.local/bin/claude", "--dangerously-skip-permissions", "--resume", ID]);
+});
+
+test("old session options and the trailing prompt are dropped", () => {
+  for (const old of [["-c"], ["--continue"], ["-r", "ff21e1df"], ["--resume", "ff21e1df"], ["--resume=ff21e1df"], ["--session-id", "ff21e1df"], ["--fork-session"], ["-r"]])
+    assert.deepEqual(resumed(["claude", "--model", "opus", ...old]), ["claude", "--model", "opus", "--resume", ID], old.join(" "));
+  assert.deepEqual(resumed(["claude", "--model", "opus", "fix"]), ["claude", "--model", "opus", "--resume", ID], "a one-word prompt");
+  assert.deepEqual(resumed(["claude", "--resume", "ff21e1df", "continue"]), ["claude", "--resume", ID]);
+});
+
+test("an unknown option keeps its value, but not the trailing prompt", () => {
+  assert.deepEqual(resumed(["claude", "--new-option", "x", "fix the bug"]), ["claude", "--new-option", "x", "--resume", ID]);
+  assert.deepEqual(resumed(["claude", "--new-flag", "fix the bug"]), ["claude", "--new-flag", "--resume", ID]);
+});
+
+test("a session closed mid-turn is asked whether to continue, only then, and never twice", () => {
+  const busy = { ...S, busy: true };
+  const ASK = RESUME.claude.ask;
+  assert.match(ASK, /\s/, "a prompt with spaces, so upstream's task rule drops it too");
+  assert.deepEqual(resumed(["claude", "--model", "opus"], busy, TAIL_MID), ["claude", "--model", "opus", "--resume", ID, ASK]);
+  assert.deepEqual(resumed(["claude"], S, TAIL_MID), ["claude", "--resume", ID]);
+  assert.deepEqual(resumed(["claude"], busy, TAIL_ESC), ["claude", "--resume", ID], "Esc leaves busy set; the transcript says interrupted");
+  assert.deepEqual(resumed(["claude"], busy, undefined), ["claude", "--resume", ID, ASK], "transcript not read: trust busy");
+  assert.equal(splitArgv(withSession({ argv: [...MAC, "claude"], cwd: "/x" }, busy, TAIL_MID)).at(-1), ASK, "a split pane is asked too");
+  assert.deepEqual(tabArgv(withSession({ argv: [...MAC, "claude"], cwd: "/x" }, busy, TAIL_MID, { claude: { ...RESUME.claude, ask: "" } })), ["claude", "--resume", ID], "no ask: no message");
+  // A pane reopened with the question, then closed again while idle: rebuilt, not rerun.
+  const again = [...MAC, "claude", "--model", "opus", "--resume", ID, ASK];
+  assert.deepEqual(tabArgv(withSession({ argv: again, cwd: "/x" }, S, TAIL_DONE)), ["claude", "--model", "opus", "--resume", ID]);
+  // Closed again before its session file exists: upstream's rule drops the question too.
+  assert.deepEqual(tabArgv({ argv: again }), ["claude", "--model", "opus", "--resume", ID]);
+  // A one-word "continue" from an earlier build is dropped by the rebuild.
+  assert.deepEqual(tabArgv(withSession({ argv: [...MAC, "claude", "--resume", ID, "continue"], cwd: "/x" }, S, TAIL_DONE)), ["claude", "--resume", ID]);
+});
+
+test("a session with no transcript starts fresh under its id", () => {
+  assert.deepEqual(resumed(["claude", "--model", "opus", "fix it"], { ...S, busy: true }, null), ["claude", "--model", "opus", "--session-id", ID]);
+});
+
+test("the resumed pane starts in the session's folder", () => {
+  const rec = { argv: [...MAC, "claude"], cwd: "/src" };
+  assert.equal(start(withSession(rec, S, TAIL_DONE)).folder, "/src/app");
+  assert.equal(start(withSession(rec, { ...S, cwd: null }, TAIL_DONE)).folder, "/src", "falls back to the record's folder");
+  const split = splitArgv(withSession({ argv: splitArgv({ argv: [...MAC, "claude"], cwd: "/old" }), cwd: "/" }, S, TAIL_DONE));
+  assert.deepEqual(split.slice(3), ["sh", "/src/app", ...MAC, "claude", "--resume", ID]);
+});
+
+test("without a session, or for other programs, nothing changes", () => {
+  const rec = { argv: [...MAC, "claude", "fix login"], cwd: "/src" };
+  assert.equal(withSession(rec, null, TAIL_DONE), rec);
+  assert.equal(withSession(rec, {}, TAIL_DONE), rec);
+  assert.deepEqual(tabArgv(withSession(rec, null)), ["claude", "--continue"]);
+  for (const argv of [[...MAC, "claude", "-p", "hi"], [...MAC, "codex"], [...MAC, "claude", "--version"], ["/bin/zsh", "-l"]]) {
+    const r = { argv, cwd: "/src" };
+    assert.equal(withSession(r, S, TAIL_DONE), r, argv.join(" "));
+  }
 });
