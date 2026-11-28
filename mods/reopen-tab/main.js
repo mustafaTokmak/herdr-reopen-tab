@@ -1,6 +1,6 @@
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { hc, exec, spaces, panes, terminals, theme, props, run, closeOverlay, notify, appHome, readTextFile } from "herdr";
+import { hc, exec, spaces, panes, terminals, theme, props, run, closeOverlay, notify, appHome, readTextFile, checking } from "herdr";
 import * as fs from "fs/promises";
 import { closedTabs, nextClose, position, splitArgv, tabArgv, start, names, tabName, base, readLedger, addToLedger, describe, RESUME } from "./plan.js";
 
@@ -151,6 +151,8 @@ async function reopenSpace(cx, plan) {
 export default class ReopenTab extends View {
   init(_props, cx) {
     this.text = "Looking for a closed tab…";
+    // `herdr-app check` runs init for real: never reopen anything from a check.
+    if (checking()) return;
     cx.spawn(async (cx) => {
       const asked = await request();
       let result;
